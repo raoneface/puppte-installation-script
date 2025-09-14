@@ -1,0 +1,114 @@
+#!/bin/bash
+
+set -e
+
+prompt_ips() {
+  read -rp "Enter Puppet Master private IP: " MASTER_IP
+  read -rp "Enter Puppet Client private IP: " CLIENT_IP
+}
+
+# Convert an IP (10.0.1.195) to AWS-style hostname (ip-10-0-1-195.ec2.internal)
+ip_to_hostname() {
+  echo "ip-$(echo "$1" | tr '.' '-')".ec2.internal
+}
+
+install_java_master() {
+  echo "Installing OpenJDK 17..."
+  sudo apt update
+  sudo apt install -y openjdk-17-jdk
+}
+
+install_puppet_repo() {
+  echo "Installing Puppet repository package..."
+  wget https://apt.puppetlabs.com/puppet8-release-jammy.deb
+  sudo dpkg -i puppet8-release-jammy.deb
+  rm puppet8-release-jammy.deb
+}
+
+clean_puppet_master() {
+  echo "Stopping Puppet server and cleaning Puppet on Master..."
+  sudo systemctl stop puppetserver || true
+  sudo apt-get remove --purge -y puppetserver puppet-agent puppet-common || true
+  sudo rm -rf /etc/puppetlabs /opt/puppetlabs /var/lib/puppet /var/log/puppet /var/run/puppetserver
+  sudo apt-get autoremove -y
+}
+
+clean_puppet_client() {
+  echo "Stopping Puppet agent and cleaning Puppet on Client..."
+  sudo systemctl stop puppet || true
+  sudo apt-get remove --purge -y puppet-agent puppet-common || true
+  sudo rm -rf /etc/puppetlabs /opt/puppetlabs /var/lib/puppet /var/log/puppet /var/run/puppet
+  sudo apt-get autoremove -y
+}
+
+setup_hosts() {
+  echo "Updating /etc/hosts with Puppet IPs and hostnames..."
+  MASTER_HOSTNAME=$(ip_to_hostname "$MASTER_IP")
+
+  sudo sed -i '/puppetmaster/d' /etc/hosts
+  sudo sed -i '/puppetclient/d' /etc/hosts
+  sudo sed -i '/puppet /d' /etc/hosts
+  sudo sed -i "/$MASTER_HOSTNAME/d" /etc/hosts
+
+  echo "$MASTER_IP $MASTER_HOSTNAME puppet puppetmaster" | sudo tee -a /etc/hosts
+  echo "$CLIENT_IP puppetclient" | sudo tee -a /etc/hosts
+}
+
+setup_master() {
+  clean_puppet_master
+  echo "Installing Puppet Server on Master..."
+  install_java_master
+  install_puppet_repo
+  sudo apt update
+  sudo apt install -y puppetserver
+
+  sudo sed -i 's/^JAVA_ARGS=.*/JAVA_ARGS="-Xms1g -Xmx1g -Djruby.logger.class=com.puppetlabs.jruby_utils.jruby.Slf4jLogger"/' /etc/default/puppetserver || true
+
+  sudo systemctl enable --now puppetserver
+  echo "Puppet Server installed and started."
+}
+
+setup_client() {
+  clean_puppet_client
+  echo "Installing Puppet Agent on Client..."
+  install_puppet_repo
+  sudo apt update
+  sudo apt install -y puppet-agent
+
+  sudo mkdir -p /etc/puppetlabs/puppet
+  sudo tee /etc/puppetlabs/puppet/puppet.conf > /dev/null <<EOF
+[main]
+certname = puppetclient
+server = puppet
+EOF
+
+  # Clean SSL directory again to avoid issues
+  sudo rm -rf /etc/puppetlabs/puppet/ssl
+
+  sudo systemctl enable --now puppet
+  echo "Puppet Agent installed and started."
+}
+
+main() {
+  prompt_ips
+  setup_hosts
+
+  echo "Are you running this script on the Puppet Master? (yes/no)"
+  read -r IS_MASTER
+  if [[ "$IS_MASTER" == "yes" ]]; then
+    setup_master
+  fi
+
+  echo "Are you running this script on the Puppet Client? (yes/no)"
+  read -r IS_CLIENT
+  if [[ "$IS_CLIENT" == "yes" ]]; then
+    setup_client
+  fi
+
+  echo "Setup complete."
+  echo "On the Puppet master, sign client certificate after CSR is received with:"
+  echo "sudo /opt/puppetlabs/bin/puppetserver ca sign --certname puppetclient"
+  echo "Then run on client: sudo /opt/puppetlabs/bin/puppet agent --test"
+}
+
+main
